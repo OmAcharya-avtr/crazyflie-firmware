@@ -26,10 +26,12 @@
 #ifndef __CONTROLLER_PID_H__
 #define __CONTROLLER_PID_H__
 
+#include <stdint.h>
 #include "stabilizer_types.h"
 
 void controllerPidInit(void);
 bool controllerPidTest(void);
+void controllerPidSetOuterMode(uint8_t mode);
 void controllerPid(control_t *control, const setpoint_t *setpoint,
                                          const sensorData_t *sensors,
                                          const state_t *state,

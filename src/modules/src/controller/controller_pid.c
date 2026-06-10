@@ -3,17 +3,26 @@
 
 #include "attitude_controller.h"
 #include "position_controller.h"
+#include "outer_controller_lqr_rl.h"
 #include "controller_pid.h"
 
 #include "log.h"
 #include "param.h"
 #include "math3d.h"
 
+#include <stdint.h>
+
 #define ATTITUDE_UPDATE_DT    (float)(1.0f/ATTITUDE_RATE)
+#define POSITION_UPDATE_DT    (float)(1.0f/POSITION_RATE)
 
 static attitude_t attitudeDesired;
 static attitude_t rateDesired;
 static float actuatorThrust;
+static outerControllerOutput_t outerControllerOutput;
+
+// 0: original PID outer loop, 1: LQR outer loop, 2: frozen RL outer loop
+static uint8_t outerControllerModeParam = OUTER_CONTROLLER_MODE_PID;
+static uint8_t outerControllerModeActive = OUTER_CONTROLLER_MODE_PID;
 
 static float cmd_thrust;
 static float cmd_roll;
@@ -28,6 +37,7 @@ void controllerPidInit(void)
 {
   attitudeControllerInit(ATTITUDE_UPDATE_DT);
   positionControllerInit();
+  outerControllerInit();
 }
 
 bool controllerPidTest(void)
@@ -37,6 +47,22 @@ bool controllerPidTest(void)
   pass &= attitudeControllerTest();
 
   return pass;
+}
+
+void controllerPidSetOuterMode(uint8_t mode)
+{
+  switch (mode) {
+    case OUTER_CONTROLLER_MODE_LQR:
+    case OUTER_CONTROLLER_MODE_RL_FROZEN:
+    case OUTER_CONTROLLER_MODE_RL_ACTIVE:
+      outerControllerModeParam = mode;
+      break;
+
+    case OUTER_CONTROLLER_MODE_PID:
+    default:
+      outerControllerModeParam = OUTER_CONTROLLER_MODE_PID;
+      break;
+  }
 }
 
 static float capAngle(float angle) {
@@ -53,12 +79,34 @@ static float capAngle(float angle) {
   return result;
 }
 
+static outerControllerMode_t getOuterControllerModeFromParam(void)
+{
+  switch (outerControllerModeParam) {
+    case OUTER_CONTROLLER_MODE_LQR:
+      return OUTER_CONTROLLER_MODE_LQR;
+
+    case OUTER_CONTROLLER_MODE_RL_FROZEN:
+      return OUTER_CONTROLLER_MODE_RL_FROZEN;
+
+    case OUTER_CONTROLLER_MODE_RL_ACTIVE:
+      return OUTER_CONTROLLER_MODE_RL_ACTIVE;
+
+    case OUTER_CONTROLLER_MODE_PID:
+    default:
+      return OUTER_CONTROLLER_MODE_PID;
+  }
+}
+
 void controllerPid(control_t *control, const setpoint_t *setpoint,
                                          const sensorData_t *sensors,
                                          const state_t *state,
                                          const stabilizerStep_t stabilizerStep)
 {
   control->controlMode = controlModeLegacy;
+
+  const outerControllerMode_t outerMode = getOuterControllerModeFromParam();
+  outerControllerModeActive = (uint8_t)outerMode;
+  outerControllerSetMode(outerMode);
 
   if (RATE_DO_EXECUTE(ATTITUDE_RATE, stabilizerStep)) {
     // Rate-controled YAW is moving YAW angle setpoint
@@ -91,17 +139,29 @@ void controllerPid(control_t *control, const setpoint_t *setpoint,
   }
 
   if (RATE_DO_EXECUTE(POSITION_RATE, stabilizerStep)) {
-    positionController(&actuatorThrust, &attitudeDesired, setpoint, state);
+    if (outerMode == OUTER_CONTROLLER_MODE_PID) {
+      positionController(&actuatorThrust, &attitudeDesired, setpoint, state);
+    } else if (outerControllerComputeWithSensors(setpoint, sensors, state,
+                                                 POSITION_UPDATE_DT,
+                                                 &outerControllerOutput)) {
+      actuatorThrust = outerControllerOutput.thrustCmd;
+      attitudeDesired.roll = outerControllerOutput.rollDeg;
+      attitudeDesired.pitch = outerControllerOutput.pitchDeg;
+    }
   }
 
   if (RATE_DO_EXECUTE(ATTITUDE_RATE, stabilizerStep)) {
-    // Switch between manual and automatic position control
-    if (setpoint->mode.z == modeDisable) {
-      actuatorThrust = setpoint->thrust;
-    }
-    if (setpoint->mode.x == modeDisable || setpoint->mode.y == modeDisable) {
-      attitudeDesired.roll = setpoint->attitude.roll;
-      attitudeDesired.pitch = setpoint->attitude.pitch;
+    // Switch between manual and automatic position control.
+    // Only apply this override for the original PID outer loop. For LQR/RL,
+    // roll, pitch and thrust are produced by outerControllerComputeWithSensors().
+    if (outerMode == OUTER_CONTROLLER_MODE_PID) {
+      if (setpoint->mode.z == modeDisable) {
+        actuatorThrust = setpoint->thrust;
+      }
+      if (setpoint->mode.x == modeDisable || setpoint->mode.y == modeDisable) {
+        attitudeDesired.roll = setpoint->attitude.roll;
+        attitudeDesired.pitch = setpoint->attitude.pitch;
+      }
     }
 
     attitudeControllerCorrectAttitudePID(state->attitude.roll, state->attitude.pitch, state->attitude.yaw,
@@ -204,6 +264,10 @@ LOG_ADD(LOG_FLOAT, accelz, &accelz)
  */
 LOG_ADD(LOG_FLOAT, actuatorThrust, &actuatorThrust)
 /**
+ * @brief Active outer controller mode: 0 PID, 1 LQR, 2 frozen RL, 3 active RL
+ */
+LOG_ADD(LOG_UINT8, outerMode, &outerControllerModeActive)
+/**
  * @brief Desired roll setpoint
  */
 LOG_ADD(LOG_FLOAT, roll,      &attitudeDesired.roll)
@@ -228,3 +292,24 @@ LOG_ADD(LOG_FLOAT, pitchRate, &rateDesired.pitch)
  */
 LOG_ADD(LOG_FLOAT, yawRate,   &rateDesired.yaw)
 LOG_GROUP_STOP(controller)
+
+/**
+ * Outer controller selector.
+ *
+ * outerCtrl.mode:
+ *   0 -> original PID position controller
+ *   1 -> LQR outer controller
+ *   2 -> frozen RL outer controller
+ *   3 -> active RL outer controller
+ */
+PARAM_GROUP_START(outerCtrl)
+/**
+ * @brief Outer controller mode:
+ * 0 = PID, 1 = LQR, 2 = frozen RL, 3 = active RL
+ */
+PARAM_ADD(PARAM_UINT8, mode, &outerControllerModeParam)
+/**
+ * @brief Active mode currently used internally
+ */
+PARAM_ADD(PARAM_UINT8, active, &outerControllerModeActive)
+PARAM_GROUP_STOP(outerCtrl)

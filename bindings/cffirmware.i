@@ -1,5 +1,7 @@
 %module cffirmware
 %include <stdint.i>
+%include "carrays.i"
+%array_class(float, floatArray);
 
 // ignore GNU specific compiler attributes
 #define __attribute__(x)
@@ -13,6 +15,7 @@
 #include "collision_avoidance.h"
 #include "imu_types.h"
 #include "controller_pid.h"
+#include "outer_controller_lqr_rl.h"
 #include "position_controller.h"
 #include "pid.h"
 #include "filter.h"
@@ -34,6 +37,7 @@
 %include "stabilizer_types.h"
 %include "collision_avoidance.h"
 %include "controller_pid.h"
+%include "outer_controller_lqr_rl.h"
 %include "imu_types.h"
 %include "controller_mellinger.h"
 %include "controller_brescianini.h"
